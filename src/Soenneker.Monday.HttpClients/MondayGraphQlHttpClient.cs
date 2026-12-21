@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using System.Net.Http;
@@ -24,9 +23,12 @@ public sealed class MondayGraphQlHttpClient : IMondayGraphQlHttpClient
     private readonly string _authHeaderName;
     private const string _defaultTemplate = "{token}";
     private readonly string? _authHeaderValueTemplate;
-    private readonly string _providerId = Guid.NewGuid().ToString("N");
+    private readonly string _providerId = CreateCacheKey();
+
     private readonly ConditionalWeakTable<string, ClientLookup> _lookups = new();
-    private readonly ConcurrentDictionary<string, byte> _clientIds = new(concurrencyLevel: 4, capacity: 7);
+    private readonly Lock _clientIdsLock = new();
+    private string? _firstClientId;
+    private HashSet<string>? _otherClientIds;
 
     private const string _prodBaseUrl = "https://api.monday.com/v2";
 
@@ -60,7 +62,7 @@ public sealed class MondayGraphQlHttpClient : IMondayGraphQlHttpClient
                 ? _configuredUri ??= new Uri(baseUrl, UriKind.Absolute)
                 : new Uri(baseUrl, UriKind.Absolute);
             string id = GetClientId(apiKey, baseUri);
-            _clientIds.TryAdd(id, 0);
+            TrackClient(id);
             lookup = new ClientLookup(baseUrl, baseUri, id);
             _lookups.AddOrUpdate(apiKey, lookup);
         }
@@ -90,19 +92,48 @@ public sealed class MondayGraphQlHttpClient : IMondayGraphQlHttpClient
         return $"{nameof(MondayGraphQlHttpClient)}:{XxHash3Util.Hash(value)}";
     }
 
+    private void TrackClient(string id)
+    {
+        lock (_clientIdsLock)
+        {
+            if (_firstClientId is null)
+                _firstClientId = id;
+            else if (_firstClientId != id)
+                (_otherClientIds ??= new HashSet<string>(StringComparer.Ordinal)).Add(id);
+        }
+    }
+
+    private (string? First, string[] Others) SnapshotClientIds()
+    {
+        // Never hold the lock while calling the cache or awaiting cleanup.
+        lock (_clientIdsLock)
+            return (_firstClientId, _otherClientIds is null ? [] : [.. _otherClientIds]);
+    }
+
+    private static string CreateCacheKey()
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        Guid.NewGuid().TryWriteBytes(bytes);
+        return System.Buffers.Text.Base64Url.EncodeToString(bytes);
+    }
+
     public void Dispose()
     {
-        foreach (string clientId in _clientIds.Keys)
-        {
+        (string? first, string[] others) = SnapshotClientIds();
+        if (first is not null)
+            _httpClientCache.RemoveSync(first);
+
+        foreach (string clientId in others)
             _httpClientCache.RemoveSync(clientId);
-        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        foreach (string clientId in _clientIds.Keys)
-        {
+        (string? first, string[] others) = SnapshotClientIds();
+        if (first is not null)
+            await _httpClientCache.Remove(first);
+
+        foreach (string clientId in others)
             await _httpClientCache.Remove(clientId);
-        }
     }
 }
